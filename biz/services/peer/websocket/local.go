@@ -7,6 +7,7 @@ import (
 	"net"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -18,7 +19,6 @@ import (
 	"github.com/PBH-BTN/trunker/utils"
 	"github.com/PBH-BTN/trunker/utils/collections/mapx"
 	"github.com/bytedance/gg/gcond"
-	"github.com/bytedance/gopkg/util/gopool"
 	json "github.com/bytedance/sonic"
 	"github.com/xxjwxc/gowp/workpool"
 )
@@ -34,8 +34,55 @@ func newManager() *manager {
 }
 
 type infoHashRoot struct {
-	infoHash string
-	peerMap  mapx.SyncStringMap[*common.Peer]
+	infoHash      string
+	peerMap       mapx.SyncStringMap[*common.Peer]
+	announceMu    sync.Mutex
+	announceQueue map[string]chan struct{}
+}
+
+// lockPeerAnnounce queues updates for a peer in the order they enter this method.
+func (root *infoHashRoot) lockPeerAnnounce(peerID string) func() {
+	root.announceMu.Lock()
+	if root.announceQueue == nil {
+		root.announceQueue = make(map[string]chan struct{})
+	}
+	previous := root.announceQueue[peerID]
+	ready := make(chan struct{})
+	root.announceQueue[peerID] = ready
+	root.announceMu.Unlock()
+
+	if previous != nil {
+		<-previous
+	}
+
+	return func() {
+		close(ready)
+		root.announceMu.Lock()
+		if root.announceQueue[peerID] == ready {
+			delete(root.announceQueue, peerID)
+		}
+		root.announceMu.Unlock()
+	}
+}
+
+func updateKnownPeer(knownPeer, announced *common.Peer) {
+	announced.PreserveSeederStatus(knownPeer)
+	knownPeer.Uploaded = announced.Uploaded
+	knownPeer.Downloaded = announced.Downloaded
+	knownPeer.LastSeen = announced.LastSeen
+	knownPeer.Event = announced.Event
+	knownPeer.Left = announced.Left
+	knownPeer.SetSeederStatusFrom(announced)
+}
+
+func (m *manager) removeStoppedPeer(infoHash, peerID string) {
+	root, ok := m.infoHashMap.Load(infoHash)
+	if !ok {
+		return
+	}
+	unlock := root.lockPeerAnnounce(peerID)
+	defer unlock()
+	root.peerMap.Delete(peerID)
 }
 
 func (m *manager) HandleAnnouncePeer(ctx context.Context, req *model.AnnounceRequest) ([]*common.Peer, error) {
@@ -64,50 +111,43 @@ func (m *manager) HandleAnnouncePeer(ctx context.Context, req *model.AnnounceReq
 		return nil, errors.New("invalid address")
 	}
 
-	root, ok := m.infoHashMap.LoadOrStoreLazy(req.InfoHash, func() *infoHashRoot {
+	// A stopped announce must not create an otherwise empty swarm entry.
+	// If the swarm already exists, serialize its removal with that peer's updates.
+	if peer.Event == common.PeerEvent_Stopped {
+		m.removeStoppedPeer(req.InfoHash, peer.GetKey())
+		_ = peer.Conn.Close()
+		return nil, nil
+	}
+
+	root, exists := m.infoHashMap.LoadOrStoreLazy(req.InfoHash, func() *infoHashRoot {
 		return &infoHashRoot{
 			infoHash: req.InfoHash,
 			peerMap:  mapx.NewSkipMap[*common.Peer](),
 		}
 	})
+	unlock := root.lockPeerAnnounce(peer.GetKey())
+	defer unlock()
+
 	peer.Conn.CloseCallback = func() {
 		if v, ok := root.peerMap.LoadAndDelete(req.PeerID); ok {
 			v.Conn = nil
 		}
 	}
-	if !ok { // first seen torrent
+	if !exists { // first seen torrent
 		root.peerMap.LoadOrStore(peer.GetKey(), peer)
 		go producer.SendPeerEvent(ctx, req.InfoHash, peer)
 		return nil, nil
 	}
-	if peer.Event == common.PeerEvent_Stopped { // stopped peer must remove and return nothing
-		_ = peer.Conn.Close()
-		root.peerMap.Delete(peer.GetKey())
-		return nil, nil
-	}
-	// A paused announce does not change an existing seeder's completion state.
-	if knownPeer, ok := root.peerMap.Load(peer.GetKey()); ok {
-		peer.PreserveSeederStatus(knownPeer)
-	}
 
-	// add to peer list
-	gopool.CtxGo(ctx, func() {
-		if knownPeer, ok := root.peerMap.Load(peer.GetKey()); ok {
-			// update current record
-			if (knownPeer.Left != 0 && peer.Left == 0) || knownPeer.Event != peer.Event {
-				go producer.SendPeerEvent(ctx, req.InfoHash, peer)
-			}
-			knownPeer.Uploaded = peer.Uploaded
-			knownPeer.Downloaded = peer.Downloaded
-			knownPeer.LastSeen = peer.LastSeen
-			knownPeer.Event = peer.Event
-			knownPeer.Left = peer.Left
-			knownPeer.SetSeederStatusFrom(peer)
-		} else {
-			// new peer!
-			root.peerMap.LoadOrStore(peer.GetKey(), peer)
+	// Apply state changes synchronously within the peer's ordered announce slot.
+	if knownPeer, ok := root.peerMap.Load(peer.GetKey()); ok {
+		if (knownPeer.Left != 0 && peer.Left == 0) || knownPeer.Event != peer.Event {
+			go producer.SendPeerEvent(ctx, req.InfoHash, peer)
 		}
-	})
+		updateKnownPeer(knownPeer, peer)
+	} else {
+		root.peerMap.LoadOrStore(peer.GetKey(), peer)
+	}
 	// get return
 	resp := make([]*common.Peer, 0, utils.Positive(min(root.peerMap.Len(), req.NumWant)))
 	root.peerMap.Range(func(_ string, value *common.Peer) bool {
