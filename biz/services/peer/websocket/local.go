@@ -18,7 +18,6 @@ import (
 	"github.com/PBH-BTN/trunker/utils"
 	"github.com/PBH-BTN/trunker/utils/collections/mapx"
 	"github.com/bytedance/gg/gcond"
-	"github.com/bytedance/gopkg/util/gopool"
 	json "github.com/bytedance/sonic"
 	"github.com/xxjwxc/gowp/workpool"
 )
@@ -36,6 +35,21 @@ func newManager() *manager {
 type infoHashRoot struct {
 	infoHash string
 	peerMap  mapx.SyncStringMap[*common.Peer]
+}
+
+
+// updateKnownPeer applies an announce synchronously so subsequent announces
+// observe the completion state established by the previous one.
+func updateKnownPeer(knownPeer, announced *common.Peer) bool {
+	changed := (knownPeer.Left != 0 && announced.Left == 0) || knownPeer.Event != announced.Event
+	announced.PreserveSeederStatus(knownPeer)
+	knownPeer.Uploaded = announced.Uploaded
+	knownPeer.Downloaded = announced.Downloaded
+	knownPeer.LastSeen = announced.LastSeen
+	knownPeer.Event = announced.Event
+	knownPeer.Left = announced.Left
+	knownPeer.SetSeederStatusFrom(announced)
+	return changed
 }
 
 func (m *manager) HandleAnnouncePeer(ctx context.Context, req *model.AnnounceRequest) ([]*common.Peer, error) {
@@ -70,6 +84,13 @@ func (m *manager) HandleAnnouncePeer(ctx context.Context, req *model.AnnounceReq
 			peerMap:  mapx.NewSkipMap[*common.Peer](),
 		}
 	})
+	if peer.Event == common.PeerEvent_Stopped {
+		root.peerMap.Delete(peer.GetKey())
+		if peer.Conn != nil {
+			_ = peer.Conn.Close()
+		}
+		return nil, nil
+	}
 	peer.Conn.CloseCallback = func() {
 		if v, ok := root.peerMap.LoadAndDelete(req.PeerID); ok {
 			v.Conn = nil
@@ -80,34 +101,16 @@ func (m *manager) HandleAnnouncePeer(ctx context.Context, req *model.AnnounceReq
 		go producer.SendPeerEvent(ctx, req.InfoHash, peer)
 		return nil, nil
 	}
-	if peer.Event == common.PeerEvent_Stopped { // stopped peer must remove and return nothing
-		_ = peer.Conn.Close()
-		root.peerMap.Delete(peer.GetKey())
-		return nil, nil
-	}
-	// A paused announce does not change an existing seeder's completion state.
-	if knownPeer, ok := root.peerMap.Load(peer.GetKey()); ok {
-		peer.PreserveSeederStatus(knownPeer)
-	}
 
-	// add to peer list
-	gopool.CtxGo(ctx, func() {
-		if knownPeer, ok := root.peerMap.Load(peer.GetKey()); ok {
-			// update current record
-			if (knownPeer.Left != 0 && peer.Left == 0) || knownPeer.Event != peer.Event {
-				go producer.SendPeerEvent(ctx, req.InfoHash, peer)
-			}
-			knownPeer.Uploaded = peer.Uploaded
-			knownPeer.Downloaded = peer.Downloaded
-			knownPeer.LastSeen = peer.LastSeen
-			knownPeer.Event = peer.Event
-			knownPeer.Left = peer.Left
-			knownPeer.SetSeederStatusFrom(peer)
-		} else {
-			// new peer!
-			root.peerMap.LoadOrStore(peer.GetKey(), peer)
+	// Apply each announce update before returning so the next announce observes
+	// the previous completion state.
+	if knownPeer, ok := root.peerMap.Load(peer.GetKey()); ok {
+		if updateKnownPeer(knownPeer, peer) {
+			go producer.SendPeerEvent(ctx, req.InfoHash, peer)
 		}
-	})
+	} else {
+		root.peerMap.LoadOrStore(peer.GetKey(), peer)
+	}
 	// get return
 	resp := make([]*common.Peer, 0, utils.Positive(min(root.peerMap.Len(), req.NumWant)))
 	root.peerMap.Range(func(_ string, value *common.Peer) bool {
