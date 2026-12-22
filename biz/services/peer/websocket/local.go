@@ -7,7 +7,6 @@ import (
 	"net"
 	"runtime"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,6 +18,7 @@ import (
 	"github.com/PBH-BTN/trunker/utils"
 	"github.com/PBH-BTN/trunker/utils/collections/mapx"
 	"github.com/bytedance/gg/gcond"
+	"github.com/bytedance/gopkg/util/gopool"
 	json "github.com/bytedance/sonic"
 	"github.com/xxjwxc/gowp/workpool"
 )
@@ -36,33 +36,38 @@ func newManager() *manager {
 type infoHashRoot struct {
 	infoHash      string
 	peerMap       mapx.SyncStringMap[*common.Peer]
-	announceMu    sync.Mutex
-	announceQueue map[string]chan struct{}
+	announceQueue mapx.SyncStringMap[*peerAnnounceQueue]
 }
 
-// lockPeerAnnounce queues updates for a peer in the order they enter this method.
-func (root *infoHashRoot) lockPeerAnnounce(peerID string) func() {
-	root.announceMu.Lock()
-	if root.announceQueue == nil {
-		root.announceQueue = make(map[string]chan struct{})
-	}
-	previous := root.announceQueue[peerID]
-	ready := make(chan struct{})
-	root.announceQueue[peerID] = ready
-	root.announceMu.Unlock()
+type peerAnnounceSlot struct {
+	done chan struct{}
+}
 
+type peerAnnounceQueue struct {
+	tail atomic.Pointer[peerAnnounceSlot]
+}
+
+// lock serializes a peer's announce updates in the order they acquire a slot.
+func (queue *peerAnnounceQueue) lock() func() {
+	slot := &peerAnnounceSlot{done: make(chan struct{})}
+	previous := queue.tail.Swap(slot)
 	if previous != nil {
-		<-previous
+		<-previous.done
 	}
-
 	return func() {
-		close(ready)
-		root.announceMu.Lock()
-		if root.announceQueue[peerID] == ready {
-			delete(root.announceQueue, peerID)
-		}
-		root.announceMu.Unlock()
+		close(slot.done)
+		queue.tail.CompareAndSwap(slot, nil)
 	}
+}
+
+// lockPeerAnnounce uses the concurrent skip map to find a per-peer queue
+// without a shared mutex. Queue entries remain for the lifetime of the root so that
+// concurrent stopped/restarted announces cannot accidentally use separate queues.
+func (root *infoHashRoot) lockPeerAnnounce(peerID string) func() {
+	queue, _ := root.announceQueue.LoadOrStoreLazy(peerID, func() *peerAnnounceQueue {
+		return &peerAnnounceQueue{}
+	})
+	return queue.lock()
 }
 
 func updateKnownPeer(knownPeer, announced *common.Peer) {
@@ -122,7 +127,8 @@ func (m *manager) HandleAnnouncePeer(ctx context.Context, req *model.AnnounceReq
 	root, exists := m.infoHashMap.LoadOrStoreLazy(req.InfoHash, func() *infoHashRoot {
 		return &infoHashRoot{
 			infoHash: req.InfoHash,
-			peerMap:  mapx.NewSkipMap[*common.Peer](),
+			peerMap:       mapx.NewSkipMap[*common.Peer](),
+			announceQueue: mapx.NewSkipMap[*peerAnnounceQueue](),
 		}
 	})
 	unlock := root.lockPeerAnnounce(peer.GetKey())
@@ -135,14 +141,14 @@ func (m *manager) HandleAnnouncePeer(ctx context.Context, req *model.AnnounceReq
 	}
 	if !exists { // first seen torrent
 		root.peerMap.LoadOrStore(peer.GetKey(), peer)
-		go producer.SendPeerEvent(ctx, req.InfoHash, peer)
+		gopool.CtxGo(ctx, func() { producer.SendPeerEvent(ctx, req.InfoHash, peer) })
 		return nil, nil
 	}
 
 	// Apply state changes synchronously within the peer's ordered announce slot.
 	if knownPeer, ok := root.peerMap.Load(peer.GetKey()); ok {
 		if (knownPeer.Left != 0 && peer.Left == 0) || knownPeer.Event != peer.Event {
-			go producer.SendPeerEvent(ctx, req.InfoHash, peer)
+			gopool.CtxGo(ctx, func() { producer.SendPeerEvent(ctx, req.InfoHash, peer) })
 		}
 		updateKnownPeer(knownPeer, peer)
 	} else {
@@ -201,6 +207,7 @@ func (m *manager) Scrape(ctx context.Context, infoHash string) (*model.ScrapeFil
 			if value.IsSeeder() {
 				complete.Add(1)
 				if value.Left == 0 {
+					// Zero bytes remaining means the peer has completed the torrent.
 					downloaded.Add(1)
 				}
 				seeder.Add(1)

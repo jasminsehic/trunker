@@ -1,11 +1,9 @@
 package handler
 
 import (
-	"encoding/json"
 	"math"
 	"testing"
 
-	"github.com/PBH-BTN/trunker/biz/model"
 	"github.com/PBH-BTN/trunker/biz/services/peer/common"
 )
 
@@ -23,11 +21,10 @@ func TestMarkMissingLeftAsUnknown(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			req := model.AnnounceRequest{}
-			if err := json.Unmarshal([]byte(tt.msg), &req); err != nil {
+			req, err := decodeWSAnnounceRequest([]byte(tt.msg))
+			if err != nil {
 				t.Fatal(err)
 			}
-			markMissingLeftAsUnknown([]byte(tt.msg), &req)
 			if req.Left != tt.want {
 				t.Fatalf("left = %d, want %d", req.Left, tt.want)
 			}

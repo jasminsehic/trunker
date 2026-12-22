@@ -9,7 +9,7 @@ import (
 )
 
 func TestAnnounceQueuePreservesCompletedSeeder(t *testing.T) {
-	root := &infoHashRoot{}
+	root := &infoHashRoot{announceQueue: mapx.NewSkipMap[*peerAnnounceQueue]()}
 	stored := &common.Peer{Left: 100, Event: common.PeerEvent_Started}
 
 	// Keep the first announce in-flight while the completion announce queues.
@@ -65,7 +65,10 @@ func TestStoppedFirstAnnounceDoesNotCreateSwarm(t *testing.T) {
 func TestStoppedAnnounceRemovesExistingPeer(t *testing.T) {
 	m := newManager()
 	root, _ := m.infoHashMap.LoadOrStoreLazy("infohash", func() *infoHashRoot {
-		return &infoHashRoot{peerMap: mapx.NewSkipMap[*common.Peer]()}
+		return &infoHashRoot{
+			peerMap:       mapx.NewSkipMap[*common.Peer](),
+			announceQueue: mapx.NewSkipMap[*peerAnnounceQueue](),
+		}
 	})
 	root.peerMap.LoadOrStore("peer", &common.Peer{ID: "peer", Event: common.PeerEvent_Started})
 

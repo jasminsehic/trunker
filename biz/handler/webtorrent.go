@@ -14,6 +14,7 @@ import (
 	"github.com/PBH-BTN/trunker/utils/conv"
 	"github.com/PBH-BTN/trunker/utils/http"
 	"github.com/PBH-BTN/trunker/utils/webtorrent"
+	"github.com/bytedance/gg/gptr"
 	"github.com/bytedance/gopkg/lang/fastrand"
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/bytedance/sonic"
@@ -119,17 +120,26 @@ func handleWSAnswer(ctx context.Context, msg []byte) error {
 	return peer.GetWSManager().AnswerToPeer(ctx, infoHash, peerId, msg)
 }
 
+// webTorrentAnnounceRequest keeps the presence of "left" distinct from an
+// explicit zero while decoding the WebTorrent-specific JSON announce.
+type webTorrentAnnounceRequest struct {
+	model.AnnounceRequest
+	Left *int64 `json:"left"`
+}
 
-func markMissingLeftAsUnknown(msg []byte, req *model.AnnounceRequest) {
-	left, err := sonic.Get(msg, "left")
-	if err != nil || left.TypeSafe() == ast.V_NULL {
-		req.Left = -1
+func decodeWSAnnounceRequest(msg []byte) (model.AnnounceRequest, error) {
+	var wireReq webTorrentAnnounceRequest
+	if err := json.Unmarshal(msg, &wireReq); err != nil {
+		return model.AnnounceRequest{}, err
 	}
+	req := wireReq.AnnounceRequest
+	req.Left = gptr.IndirectOr(wireReq.Left, int64(-1))
+	return req, nil
 }
 
 func handleWSAnnounce(ctx context.Context, msg []byte, c *app.RequestContext, conn *model.Conn) error {
-	req := model.AnnounceRequest{}
-	if err := json.Unmarshal(msg, &req); err != nil {
+	req, err := decodeWSAnnounceRequest(msg)
+	if err != nil {
 		metrics.EmitCounter(metrics.CounterInvalidRequest, 1, map[string]string{
 			metrics.LabelReason: "bind error",
 		})
@@ -141,7 +151,6 @@ func handleWSAnnounce(ctx context.Context, msg []byte, c *app.RequestContext, co
 	if !validAnnounceReq(&req.HttpAnnounceRequest) {
 		return errors.New("invalid request")
 	}
-	markMissingLeftAsUnknown(msg, &req)
 	gopool.CtxGo(ctx, func() {
 		metrics.EmitCounter(metrics.CounterAnnounce, 1, map[string]string{
 			metrics.LabelSource: "websocket",
