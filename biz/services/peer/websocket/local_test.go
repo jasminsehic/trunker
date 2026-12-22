@@ -23,10 +23,12 @@ func TestUpdateKnownPeerPreservesCompletedStatusAcrossPausedAnnounce(t *testing.
 func TestFirstStoppedAnnounceDoesNotInsertPeer(t *testing.T) {
 	m := newManager()
 	req := &model.AnnounceRequest{
-		InfoHash: "test-info-hash",
-		PeerID:   "test-peer",
-		Event:    "stopped",
-		Type:     model.PeerTypeWebtorrent,
+		HttpAnnounceRequest: model.HttpAnnounceRequest{
+			InfoHash: "test-info-hash",
+			PeerID:   "test-peer",
+			Event:    "stopped",
+			Type:     model.PeerTypeWebtorrent,
+		},
 	}
 
 	peers, err := m.HandleAnnouncePeer(t.Context(), req)
