@@ -119,6 +119,14 @@ func handleWSAnswer(ctx context.Context, msg []byte) error {
 	return peer.GetWSManager().AnswerToPeer(ctx, infoHash, peerId, msg)
 }
 
+
+func markMissingLeftAsUnknown(msg []byte, req *model.AnnounceRequest) {
+	left, err := sonic.Get(msg, "left")
+	if err != nil || left.TypeSafe() == ast.V_NULL {
+		req.Left = -1
+	}
+}
+
 func handleWSAnnounce(ctx context.Context, msg []byte, c *app.RequestContext, conn *model.Conn) error {
 	req := model.AnnounceRequest{}
 	if err := json.Unmarshal(msg, &req); err != nil {
@@ -133,6 +141,7 @@ func handleWSAnnounce(ctx context.Context, msg []byte, c *app.RequestContext, co
 	if !validAnnounceReq(&req.HttpAnnounceRequest) {
 		return errors.New("invalid request")
 	}
+	markMissingLeftAsUnknown(msg, &req)
 	gopool.CtxGo(ctx, func() {
 		metrics.EmitCounter(metrics.CounterAnnounce, 1, map[string]string{
 			metrics.LabelSource: "websocket",
