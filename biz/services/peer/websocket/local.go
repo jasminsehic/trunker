@@ -46,7 +46,7 @@ func (m *manager) HandleAnnouncePeer(ctx context.Context, req *model.AnnounceReq
 		IPv6:       net.ParseIP(req.IPv6),
 		ClientIP:   req.ClientIP,
 		Uploaded:   gcond.If(req.Uploaded >= 0, uint64(req.Uploaded), 0),
-		Left:       gcond.If(req.Left >= 0, uint64(req.Uploaded), math.MaxUint64),
+		Left:       gcond.If(req.Left >= 0, uint64(req.Left), math.MaxUint64),
 		Port:       req.Port,
 		Type:       req.Type,
 		Downloaded: gcond.If(req.Downloaded >= 0, uint64(req.Downloaded), 0),
@@ -85,6 +85,11 @@ func (m *manager) HandleAnnouncePeer(ctx context.Context, req *model.AnnounceReq
 		root.peerMap.Delete(peer.GetKey())
 		return nil, nil
 	}
+	// A paused announce does not change an existing seeder's completion state.
+	if knownPeer, ok := root.peerMap.Load(peer.GetKey()); ok {
+		peer.PreserveSeederStatus(knownPeer)
+	}
+
 	// add to peer list
 	gopool.CtxGo(ctx, func() {
 		if knownPeer, ok := root.peerMap.Load(peer.GetKey()); ok {
@@ -97,7 +102,7 @@ func (m *manager) HandleAnnouncePeer(ctx context.Context, req *model.AnnounceReq
 			knownPeer.LastSeen = peer.LastSeen
 			knownPeer.Event = peer.Event
 			knownPeer.Left = peer.Left
-			knownPeer.Event = peer.Event
+			knownPeer.SetSeederStatusFrom(peer)
 		} else {
 			// new peer!
 			root.peerMap.LoadOrStore(peer.GetKey(), peer)
@@ -117,12 +122,15 @@ func (m *manager) HandleAnnouncePeer(ctx context.Context, req *model.AnnounceReq
 		if value.Event == common.PeerEvent_Stopped { // stopped peer should not return
 			return true
 		}
+		if value.ID == peer.ID {
+			return true
+		}
+		if peer.Type == model.PeerTypeWebtorrent && !common.CanReceiveOffersFrom(peer, value) {
+			return true
+		}
 
 		if len(resp) >= req.NumWant {
 			return false
-		}
-		if value.ID == peer.ID {
-			return true
 		}
 		resp = append(resp, value)
 		return true
@@ -150,16 +158,12 @@ func (m *manager) Scrape(ctx context.Context, infoHash string) (*model.ScrapeFil
 	p := workpool.New(runtime.NumCPU() * 2)
 	root.peerMap.Range(func(_ string, value *common.Peer) bool {
 		p.Do(func() error {
-			if value.Left == 0 {
-				downloaded.Add(1)
+			if value.IsSeeder() {
 				complete.Add(1)
-				if value.Event != common.PeerEvent_Stopped {
-					seeder.Add(1)
+				if value.Left == 0 {
+					downloaded.Add(1)
 				}
-				return nil
-			}
-			if value.Event == common.PeerEvent_Completed {
-				complete.Add(1)
+				seeder.Add(1)
 			} else {
 				incomplete.Add(1)
 			}

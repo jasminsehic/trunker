@@ -25,6 +25,7 @@ type Peer struct {
 	Conn       *model.Conn `json:"-"`
 	Type       model.PeerType
 	Event      PeerEvent
+	seeder     bool
 	Source     model.Source
 }
 
@@ -92,6 +93,7 @@ const (
 	PeerEvent_Started
 	PeerEvent_Stopped
 	PeerEvent_Completed
+	PeerEvent_Paused
 )
 
 func ParsePeerEvent(s string) PeerEvent {
@@ -102,9 +104,38 @@ func ParsePeerEvent(s string) PeerEvent {
 		return PeerEvent_Stopped
 	case "completed":
 		return PeerEvent_Completed
+	case "paused":
+		return PeerEvent_Paused
 	default:
 		return PeerEvent_Unknown
 	}
+}
+
+func (p *Peer) IsSeeder() bool {
+	if p == nil || p.Event == PeerEvent_Stopped {
+		return false
+	}
+	if p.Event == PeerEvent_Paused {
+		return p.seeder
+	}
+	return p.Left == 0 || p.Event == PeerEvent_Completed
+}
+
+// PreserveSeederStatus retains a completed peer's status on a paused announce.
+func (p *Peer) PreserveSeederStatus(previous *Peer) {
+	if p.Event == PeerEvent_Paused && previous.IsSeeder() {
+		p.seeder = true
+	}
+}
+
+// SetSeederStatusFrom copies the effective completion state from an announce.
+func (p *Peer) SetSeederStatusFrom(announced *Peer) {
+	p.seeder = announced.IsSeeder()
+}
+
+// CanReceiveOffersFrom reports whether receiver may receive offers from sender.
+func CanReceiveOffersFrom(sender, receiver *Peer) bool {
+	return sender != nil && receiver != nil && (!sender.IsSeeder() || !receiver.IsSeeder())
 }
 
 func (e PeerEvent) String() string {
@@ -115,6 +146,8 @@ func (e PeerEvent) String() string {
 		return "stopped"
 	case PeerEvent_Completed:
 		return "completed"
+	case PeerEvent_Paused:
+		return "paused"
 	default:
 		return "unknown"
 	}
